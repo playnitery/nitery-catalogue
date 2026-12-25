@@ -1,0 +1,85 @@
+# Lives in the PUBLIC nitery-catalogue repo: .github/workflows/build-catalogue.yml
+name: Build catalogue
+on:
+  workflow_dispatch:
+    inputs:
+      test: {description: "Small test build", type: boolean, default: true}
+      force: {description: "Rebuild even if the snapshot is unchanged", type: boolean, default: false}
+      genres: {description: "Use MusicBrainz genres (non-commercial licence)", type: boolean, default: true}
+  schedule:
+    - cron: "17 6 5 1,4,7,10 *"
+permissions: {contents: read, pages: write, id-token: write}
+concurrency: {group: catalogue, cancel-in-progress: false}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    environment: {name: github-pages}
+    env:
+      SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+      DUMPS: https://data.metabrainz.org/pub/musicbrainz/data/json-dumps
+      MODE: ${{ inputs.test && 'test' || 'full' }}
+      NITERY_CONTACT: playnitery@gmail.com
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository_owner }}/nitery-app
+          token: ${{ secrets.GAME_REPO_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with: {node-version: 22}
+      - name: Is there anything new?
+        id: snap
+        run: |
+          SNAP=$(curl -fsSL --retry 3 "$DUMPS/LATEST" | tr -d '[:space:]')
+          code=$(curl -sSL --retry 3 -o live.json -w '%{http_code}' "$SITE/manifest.json")
+          # 404 means nothing is published yet. Any other error stops the run, so the safety checks are never skipped.
+          if [ "$code" = 404 ]; then rm -f live.json; elif [ "$code" != 200 ]; then echo "Live catalogue returned $code"; exit 1; fi
+          NEW=true
+          if [ "$MODE" = full ] && [ "${{ inputs.force }}" != true ] && [ -f live.json ]; then
+            [ "$(jq -r '.snapshot + " " + (.test|tostring)' live.json)" = "$SNAP false" ] && NEW=false
+          fi
+          echo "snap=$SNAP" >> "$GITHUB_OUTPUT"; echo "new=$NEW" >> "$GITHUB_OUTPUT"
+      - name: Download dumps
+        if: steps.snap.outputs.new == 'true'
+        run: |
+          mkdir dl && cd dl
+          for f in SHA256SUMS release-group.tar.xz artist.tar.xz; do curl -fSL --retry 5 -C - -O "$DUMPS/${{ steps.snap.outputs.snap }}/$f"; done
+          grep -E '[ *](release-group|artist)\.tar\.xz$' SHA256SUMS > want
+          test "$(wc -l < want)" = 2
+          sha256sum -c want
+      - name: Popular set (Wikidata)
+        if: steps.snap.outputs.new == 'true'
+        continue-on-error: true
+        timeout-minutes: 90
+        run: npm run ${{ inputs.test && 'data' || 'data:large' }}
+      - name: Keep the last good popular set if Wikidata failed
+        if: steps.snap.outputs.new == 'true'
+        run: |
+          good() { [ -f "$1" ] && [ "$(jq '.b|length' "$1" 2>/dev/null || echo 0)" -ge 1000 ]; }
+          if ! good public/music.json; then
+            mkdir -p public; rm -f public/music.json
+            if curl -fsSL "$SITE/music.json" -o prev.json && good prev.json; then mv prev.json public/music.json; fi
+          fi
+      - name: Extract and shard
+        if: steps.snap.outputs.new == 'true'
+        run: |
+          node --max-old-space-size=8192 scripts/mb-extract.mjs \
+            --release-groups <(tar -xJOf dl/release-group.tar.xz mbdump/release-group) \
+            --artists <(tar -xJOf dl/artist.tar.xz mbdump/artist) \
+            --out build/rows.jsonl ${{ inputs.test && '--limit 200000' || '' }} ${{ (github.event_name == 'workflow_dispatch' && !inputs.genres) && '--no-mb-genres' || '' }}
+          node --max-old-space-size=8192 scripts/build-shards.mjs build/rows.jsonl --out site
+      - name: Check before publishing
+        if: steps.snap.outputs.new == 'true'
+        run: |
+          [ -f public/music.json ] && cp public/music.json site/
+          echo "Music data from MusicBrainz (musicbrainz.org). Core data: CC0. Genre data: CC BY-NC-SA 3.0, non-commercial, share alike." > site/LICENSE.txt
+          node scripts/check-catalogue.mjs site "${{ steps.snap.outputs.snap }}" "$MODE" live.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.snap.outputs.new == 'true'
+        with: {name: unmapped-tags, path: build/unmapped-tags.csv}
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.snap.outputs.new == 'true'
+        with: {path: site}
+      - uses: actions/deploy-pages@v4
+        if: steps.snap.outputs.new == 'true'
